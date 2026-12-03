@@ -4,6 +4,7 @@ import time
 import cv2
 from hand_tracking import HandTracker
 from game import Game
+from sounds import SoundManager
 import settings as s
 
 # --- Camera setup (tuned for speed) ---
@@ -27,6 +28,7 @@ else:
     cv2.resizeWindow(s.WINDOW_NAME, s.WINDOW_START_WIDTH, s.WINDOW_START_HEIGHT)
 
 tracker = HandTracker()
+sounds = SoundManager()
 game = None   # created once we know the camera frame size
 
 last_time = time.perf_counter()
@@ -64,10 +66,16 @@ while True:
         tracker.draw_hand(frame, pts, color, game.k)
 
     game.update(hands, dt)
+    for event in game.pop_events():
+        sounds.play(*event)
     game.draw(frame)
 
     if s.SHOW_FPS:
         cv2.putText(frame, f"{fps:.0f} FPS", (12, game.height - 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6 * game.k, (200, 200, 200), 1, cv2.LINE_AA)
+
+    if not sounds.enabled:
+        cv2.putText(frame, "MUTED (press M)", (12, game.height - 42),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6 * game.k, (200, 200, 200), 1, cv2.LINE_AA)
 
     cv2.imshow(s.WINDOW_NAME, frame)
@@ -77,6 +85,8 @@ while True:
         break
     if key == ord('r'):
         game.reset()
+    if key == ord('m'):
+        sounds.toggle_mute()
     if key == ord('f'):
         fullscreen = not fullscreen
         cv2.setWindowProperty(

@@ -16,6 +16,12 @@ DETECT_WIDTH = 640             # hands are detected on a downscaled copy (faster
 USE_MJPG = True                # lets most webcams deliver 30 FPS at 720p
 SHOW_FPS = True                # small FPS counter in the bottom-left corner
 
+# Sound
+SOUND_ENABLED = True
+SOUND_VOLUME = 0.6              # 0.0 - 1.0
+MUSIC_ENABLED = True            # background music while playing
+MUSIC_VOLUME = 0.25            # 0.0 - 1.0 (keep it low so effects stay clear)
+
 # Look
 P1_COLOR = (255, 90, 30)       # blue
 P2_COLOR = (50, 60, 255)       # red

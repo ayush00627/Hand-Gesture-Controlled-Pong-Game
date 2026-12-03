@@ -67,6 +67,7 @@ class Game:
         self.speed_inc = s.SPEED_INCREASE * k
         self.reset_r = int(s.RESET_CIRCLE_RADIUS * k)
 
+        self.events = []          # sound events for main.py to play
         self.vignette = self._make_vignette()
         self.reset()
 
@@ -94,6 +95,7 @@ class Game:
         self.particles = []
         self.trail = deque(maxlen=s.TRAIL_LENGTH)
         self.serve(random.choice([-1, 1]))
+        self.events.append(("restart",))   # tells main.py to (re)start the music
 
     def serve(self, direction):
         self.ball = [self.width / 2, self.height / 2]
@@ -103,6 +105,11 @@ class Game:
                     self.speed * math.sin(angle)]
         self.trail.clear()
         self.serve_timer = float(s.SERVE_DELAY_FRAMES)
+
+    def pop_events(self):
+        """Return and clear the events (hit / wall / goal / win) since the last call."""
+        events, self.events = self.events, []
+        return events
 
     def spawn_particles(self, x, y, color, count):
         for _ in range(count):
@@ -185,9 +192,11 @@ class Game:
         if by - r < 0:
             self.ball[1] = r
             self.vel[1] = abs(self.vel[1])
+            self.events.append(("wall",))
         elif by + r > self.height:
             self.ball[1] = self.height - r
             self.vel[1] = -abs(self.vel[1])
+            self.events.append(("wall",))
 
         # Paddles
         left_edge = self.margin + self.paddle_w
@@ -213,6 +222,8 @@ class Game:
         vy = offset * self.speed * 0.75
         vx = math.sqrt(max(self.speed ** 2 - vy ** 2, 1))
         self.vel = [direction * vx, vy]
+        level = (self.speed - self.start_speed) / max(1e-6, self.max_speed - self.start_speed)
+        self.events.append(("hit", max(0.0, min(1.0, level))))
         colors = [s.P1_COLOR, s.P2_COLOR]
         self.spawn_particles(self.ball[0], self.ball[1], colors[player], 10)
 
@@ -224,7 +235,9 @@ class Game:
         if self.scores[player] >= s.WIN_SCORE:
             self.winner = player
             self.trail.clear()
+            self.events.append(("win",))
         else:
+            self.events.append(("goal",))
             # serve toward the player who just lost the point
             self.serve(-1 if player == 1 else 1)
 
