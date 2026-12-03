@@ -39,9 +39,20 @@ PADDLE_SMOOTHING = 0.4         # 0 = very smooth/laggy, 1 = raw/jittery
 BALL_RADIUS = 14
 BALL_COLOR = (0, 215, 255)           # yellow (BGR). Try (0, 0, 255) red, (0, 0, 0) black, (0, 255, 0) green
 BALL_OUTLINE_COLOR = (0, 0, 0)       # dark outline keeps it visible on any background
-START_SPEED = 7
-SPEED_INCREASE = 0.5           # added on every paddle hit
-MAX_SPEED = 18
+
+# Difficulty: "easy", "normal" or "hard"
+#   start = speed of the first serve
+#   boost = speed added on every paddle hit
+#   top   = the fastest the ball can get (keep this at 30 or below so the
+#           ball can't skip through a paddle)
+DIFFICULTY = "hard"
+_DIFFICULTY_PRESETS = {
+    #           start  boost  top
+    "easy":   ( 7,     0.5,   18),
+    "normal": ( 9,     0.7,   24),
+    "hard":   (11,     0.9,   30),
+}
+START_SPEED, SPEED_INCREASE, MAX_SPEED = _DIFFICULTY_PRESETS[DIFFICULTY]
 SERVE_DELAY_FRAMES = 75        # 3-2-1 countdown before each serve
 
 # Rules
