@@ -4,6 +4,8 @@ os.environ["GLOG_minloglevel"] = "2"   # hides harmless MediaPipe log noise
 import cv2
 import mediapipe as mp
 
+import settings as s
+
 
 class HandTracker:
 
@@ -11,13 +13,22 @@ class HandTracker:
         self.mp_hands = mp.solutions.hands
         self.hands = self.mp_hands.Hands(
             max_num_hands=2,
-            min_detection_confidence=0.7,
-            min_tracking_confidence=0.7,
+            model_complexity=0,             # lighter, faster model
+            min_detection_confidence=0.6,
+            min_tracking_confidence=0.6,
         )
         self.connections = self.mp_hands.HAND_CONNECTIONS
 
     def detect_hands(self, frame):
-        """Run detection on a BGR frame and return MediaPipe's results."""
+        """Run detection on a downscaled copy of the BGR frame.
+
+        MediaPipe returns normalised (0-1) coordinates, so the results
+        still map correctly onto the full-size frame.
+        """
+        h, w = frame.shape[:2]
+        if w > s.DETECT_WIDTH:
+            small_h = int(h * s.DETECT_WIDTH / w)
+            frame = cv2.resize(frame, (s.DETECT_WIDTH, small_h), interpolation=cv2.INTER_AREA)
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         return self.hands.process(rgb_frame)
 

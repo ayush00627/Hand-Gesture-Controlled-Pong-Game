@@ -12,6 +12,8 @@ FONT = cv2.FONT_HERSHEY_DUPLEX
 AA = cv2.LINE_AA
 GREEN = (90, 220, 90)
 GRAY = (150, 150, 150)
+REFERENCE_FPS = 30.0     # speeds in settings.py are "per frame at 30 FPS"
+GLOW_DOWNSCALE = 4       # the glow is drawn and blurred at 1/4 size (fast)
 
 
 # ----------------------------------------------------------------------
@@ -69,15 +71,18 @@ class Game:
         self.reset()
 
     def _make_vignette(self):
+        """Precomputed 8-bit brightness mask (so the effect is one fast multiply)."""
         ys = np.linspace(-1, 1, self.height, dtype=np.float32)[:, None]
         xs = np.linspace(-1, 1, self.width, dtype=np.float32)[None, :]
         d = np.sqrt(xs ** 2 + ys ** 2)
         v = 1.0 - 0.5 * np.clip(d - 0.45, 0, 1)
-        return (v * s.BACKGROUND_BRIGHTNESS)[:, :, None].astype(np.float32)
+        return np.clip(v * s.BACKGROUND_BRIGHTNESS * 255, 0, 255).astype(np.uint8)
 
     def style_background(self, frame):
-        """Darken the camera image and add a soft vignette."""
-        return (frame.astype(np.float32) * self.vignette).astype(np.uint8)
+        """BGR camera frame -> darkened grayscale with a soft vignette (BGR)."""
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.multiply(gray, self.vignette, scale=1.0 / 255.0)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
     # ------------------------------------------------------------------
     def reset(self):
@@ -85,7 +90,7 @@ class Game:
         self.paddle_y = [self.height / 2, self.height / 2]
         self.detected = [False, False]
         self.winner = None
-        self.reset_hold = 0
+        self.reset_hold = 0.0
         self.particles = []
         self.trail = deque(maxlen=s.TRAIL_LENGTH)
         self.serve(random.choice([-1, 1]))
@@ -97,7 +102,7 @@ class Game:
         self.vel = [direction * self.speed * math.cos(angle),
                     self.speed * math.sin(angle)]
         self.trail.clear()
-        self.serve_timer = s.SERVE_DELAY_FRAMES
+        self.serve_timer = float(s.SERVE_DELAY_FRAMES)
 
     def spawn_particles(self, x, y, color, count):
         for _ in range(count):
@@ -108,8 +113,12 @@ class Game:
                                    random.randint(12, 22), color])
 
     # ------------------------------------------------------------------
-    def update(self, hands):
-        """hands = list of hands, each a list of 21 (x, y) pixel points."""
+    def update(self, hands, dt=1.0 / REFERENCE_FPS):
+        """hands = list of hands (21 (x, y) pixel points each); dt = seconds since last frame."""
+        # step = how many "30 FPS frames" have passed. Keeps the game speed
+        # the same even if the real frame rate dips.
+        step = max(0.25, min(dt * REFERENCE_FPS, 3.0))
+
         targets = [None, None]
         in_circle = False
         cx, cy = self.width // 2, self.height // 2
@@ -126,42 +135,48 @@ class Game:
         self.detected = [t is not None for t in targets]
 
         # Reset by holding a fingertip in the centre circle
-        self.reset_hold = self.reset_hold + 1 if in_circle else 0
+        self.reset_hold = self.reset_hold + step if in_circle else 0.0
         if self.reset_hold >= s.RESET_HOLD_FRAMES:
             self.reset()
             return
 
-        # Move paddles toward the hands (smoothed)
+        # Move paddles toward the hands (smoothed, frame-rate independent)
+        alpha = 1 - (1 - s.PADDLE_SMOOTHING) ** step
         half = self.paddle_h / 2
         for i in range(2):
             if targets[i] is not None:
-                self.paddle_y[i] += (targets[i] - self.paddle_y[i]) * s.PADDLE_SMOOTHING
+                self.paddle_y[i] += (targets[i] - self.paddle_y[i]) * alpha
             self.paddle_y[i] = max(half, min(self.height - half, self.paddle_y[i]))
 
         # Sparks
         for p in self.particles:
-            p[0] += p[2]
-            p[1] += p[3]
-            p[4] -= 1
+            p[0] += p[2] * step
+            p[1] += p[3] * step
+            p[4] -= step
         self.particles = [p for p in self.particles if p[4] > 0]
 
         if self.winner is not None:
             return
 
         if self.serve_timer > 0:
-            self.serve_timer -= 1
+            self.serve_timer -= step
             return
 
-        self.move_ball()
+        # Move the ball in small sub-steps so it can never skip through a paddle
+        n = max(1, int(math.ceil(step)))
+        for _ in range(n):
+            self.move_ball(step / n)
+            if self.winner is not None or self.serve_timer > 0:
+                break
 
     def paddle_x(self, player):
         if player == 0:
             return self.margin
         return self.width - self.margin - self.paddle_w
 
-    def move_ball(self):
-        self.ball[0] += self.vel[0]
-        self.ball[1] += self.vel[1]
+    def move_ball(self, step):
+        self.ball[0] += self.vel[0] * step
+        self.ball[1] += self.vel[1] * step
         self.trail.append((int(self.ball[0]), int(self.ball[1])))
         bx, by = self.ball
         r = self.ball_r
@@ -221,20 +236,22 @@ class Game:
         colors = [s.P1_COLOR, s.P2_COLOR]
         pw, ph = self.paddle_w, self.paddle_h
         ball = (int(self.ball[0]), int(self.ball[1]))
+        q = GLOW_DOWNSCALE
 
-        # 1. Glow layer (blurred at low resolution, then added on top)
-        layer = np.zeros_like(frame)
+        # 1. Glow: drawn directly at 1/4 size, blurred, then added on top
+        layer = np.zeros((h // q, w // q, 3), np.uint8)
         for i in range(2):
             x, y = self.paddle_x(i), int(self.paddle_y[i])
-            rounded_rect(layer, x, y - ph // 2, x + pw, y + ph // 2, pw // 2, colors[i])
+            rounded_rect(layer, x // q, (y - ph // 2) // q, (x + pw) // q,
+                         (y + ph // 2) // q, max(1, pw // (2 * q)), colors[i])
         if self.winner is None:
-            cv2.circle(layer, ball, int(self.ball_r * 1.6), s.BALL_COLOR, -1, AA)
+            cv2.circle(layer, (ball[0] // q, ball[1] // q),
+                       max(2, int(self.ball_r * 1.6 / q)), s.BALL_COLOR, -1)
         for p in self.particles:
-            cv2.circle(layer, (int(p[0]), int(p[1])), max(2, int(3 * k)), p[5], -1)
-        small = cv2.resize(layer, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
-        small = cv2.GaussianBlur(small, (0, 0), 5)
-        glow = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-        cv2.addWeighted(frame, 1.0, glow, 1.4, 0, frame)
+            cv2.circle(layer, (int(p[0]) // q, int(p[1]) // q), 1, p[5], -1)
+        layer = cv2.GaussianBlur(layer, (0, 0), 2.2)
+        glow = cv2.resize(layer, (w, h), interpolation=cv2.INTER_LINEAR)
+        cv2.addWeighted(frame, 1.0, glow, 1.6, 0, frame)
 
         # 2. Dashed centre line
         dash, gap, y = int(16 * k), int(12 * k), 0
@@ -275,10 +292,11 @@ class Game:
         c = (w // 2, h // 2)
         cv2.circle(frame, c, self.reset_r, (220, 220, 220), max(1, int(k)), AA)
         if self.reset_hold > 0:
-            frac = self.reset_hold / s.RESET_HOLD_FRAMES
+            frac = min(1.0, self.reset_hold / s.RESET_HOLD_FRAMES)
             cv2.ellipse(frame, c, (self.reset_r, self.reset_r), -90, 0, 360 * frac,
                         s.WHITE, max(3, int(5 * k)), AA)
-        put_text(frame, "RESET", c[0], c[1] - int(self.reset_r * 0.62), 0.5 * k, (200, 200, 200), max(1, int(k)))
+        put_text(frame, "RESET", c[0], c[1] - int(self.reset_r * 0.62),
+                 0.5 * k, (200, 200, 200), max(1, int(k)))
 
         # 7. HUD
         self.draw_hud(frame, colors)

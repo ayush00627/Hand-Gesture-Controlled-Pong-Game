@@ -11,6 +11,11 @@ START_FULLSCREEN = True         # False = start in a large window instead
 WINDOW_START_WIDTH = 1280
 WINDOW_START_HEIGHT = 720
 
+# Performance
+DETECT_WIDTH = 640             # hands are detected on a downscaled copy (faster)
+USE_MJPG = True                # lets most webcams deliver 30 FPS at 720p
+SHOW_FPS = True                # small FPS counter in the bottom-left corner
+
 # Look
 P1_COLOR = (255, 90, 30)       # blue
 P2_COLOR = (50, 60, 255)       # red
