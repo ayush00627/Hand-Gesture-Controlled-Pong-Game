@@ -1,84 +1,44 @@
 import os
-os.environ["GLOG_minloglevel"] = "2"
+os.environ["GLOG_minloglevel"] = "2"   # hides harmless MediaPipe log noise
+
 import cv2
 import mediapipe as mp
 
 
 class HandTracker:
-    def __init__(self):
-        ...
-
-    def detect_hands(self, frame):
-        ...
-        return results, frame
-
-    def get_index_tips(self, results, frame_shape):
-        h, w, _ = frame_shape
-        tips = []
-        if results.multi_hand_landmarks:
-            for hand in results.multi_hand_landmarks:
-                tip = hand.landmark[8]
-                tips.append((int(tip.x * w), int(tip.y * h)))
-        return tips
 
     def __init__(self):
         self.mp_hands = mp.solutions.hands
-
         self.hands = self.mp_hands.Hands(
             max_num_hands=2,
             min_detection_confidence=0.7,
-            min_tracking_confidence=0.7
+            min_tracking_confidence=0.7,
         )
-
-        self.mp_draw = mp.solutions.drawing_utils
+        self.connections = self.mp_hands.HAND_CONNECTIONS
 
     def detect_hands(self, frame):
+        """Run detection on a BGR frame and return MediaPipe's results."""
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        return self.hands.process(rgb_frame)
 
-        rgb_frame = cv2.cvtColor(
-            frame, cv2.COLOR_BGR2RGB
-        )
-
-        results = self.hands.process(rgb_frame)
-
+    def get_hands(self, results, frame_shape):
+        """Return one list of 21 (x, y) pixel points per detected hand."""
+        h, w, _ = frame_shape
+        hands = []
         if results.multi_hand_landmarks:
+            for hand in results.multi_hand_landmarks:
+                hands.append([(int(p.x * w), int(p.y * h)) for p in hand.landmark])
+        return hands
 
-            for hand_landmarks in results.multi_hand_landmarks:
+    def draw_hand(self, frame, points, color, scale=1.0):
+        """Draw a clean hand skeleton with a highlighted index fingertip."""
+        line_w = max(2, int(2 * scale))
+        for a, b in self.connections:
+            cv2.line(frame, points[a], points[b], color, line_w, cv2.LINE_AA)
+        for p in points:
+            cv2.circle(frame, p, max(2, int(3 * scale)), (255, 255, 255), -1, cv2.LINE_AA)
 
-                # Draw hand landmarks
-                self.mp_draw.draw_landmarks(
-                    frame,
-                    hand_landmarks,
-                    self.mp_hands.HAND_CONNECTIONS
-                )
-
-                # Get frame dimensions
-                h, w, c = frame.shape
-
-                # Get index fingertip (landmark 8)
-                index_tip = hand_landmarks.landmark[8]
-
-                # Convert coordinates
-                cx = int(index_tip.x * w)
-                cy = int(index_tip.y * h)
-
-                # Highlight index fingertip
-                cv2.circle(
-                    frame,
-                    (cx, cy),
-                    12,
-                    (255, 0, 255),
-                    cv2.FILLED
-                )
-
-                # Display coordinates
-                cv2.putText(
-                    frame,
-                    f"X: {cx} Y: {cy}",
-                    (cx + 15, cy - 15),
-                    cv2.FONT_HERSHEY_PLAIN,
-                    1.2,
-                    (255, 0, 255),
-                    2
-                )
-
-        return results, frame
+        # The fingertip that controls the paddle
+        tip = points[8]
+        cv2.circle(frame, tip, int(15 * scale), color, max(2, int(3 * scale)), cv2.LINE_AA)
+        cv2.circle(frame, tip, int(5 * scale), color, -1, cv2.LINE_AA)

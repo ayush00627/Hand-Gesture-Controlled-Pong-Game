@@ -1,85 +1,343 @@
+import math
 import random
+from collections import deque
 
 import cv2
+import numpy as np
 
 import settings as s
 
+INDEX_TIP = 8
+FONT = cv2.FONT_HERSHEY_DUPLEX
+AA = cv2.LINE_AA
+GREEN = (90, 220, 90)
+GRAY = (150, 150, 150)
 
+
+# ----------------------------------------------------------------------
+# Drawing helpers
+# ----------------------------------------------------------------------
+def rounded_rect(img, x1, y1, x2, y2, radius, color):
+    """Filled rounded rectangle."""
+    radius = int(max(1, min(radius, (x2 - x1) // 2, (y2 - y1) // 2)))
+    cv2.rectangle(img, (x1 + radius, y1), (x2 - radius, y2), color, -1)
+    cv2.rectangle(img, (x1, y1 + radius), (x2, y2 - radius), color, -1)
+    for cx, cy in ((x1 + radius, y1 + radius), (x2 - radius, y1 + radius),
+                   (x1 + radius, y2 - radius), (x2 - radius, y2 - radius)):
+        cv2.circle(img, (cx, cy), radius, color, -1, AA)
+
+
+def blend_rounded_rect(frame, x1, y1, x2, y2, radius, color, alpha):
+    """Semi-transparent rounded rectangle."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return
+    roi = frame[y1:y2, x1:x2]
+    layer = roi.copy()
+    rounded_rect(layer, 0, 0, x2 - x1 - 1, y2 - y1 - 1, radius, color)
+    cv2.addWeighted(layer, alpha, roi, 1 - alpha, 0, roi)
+
+
+def put_text(frame, text, cx, cy, scale, color, thick=1):
+    """Centered text with a soft drop shadow."""
+    (tw, th), _ = cv2.getTextSize(text, FONT, scale, thick)
+    org = (int(cx - tw / 2), int(cy + th / 2))
+    cv2.putText(frame, text, (org[0] + 2, org[1] + 2), FONT, scale, (0, 0, 0), thick, AA)
+    cv2.putText(frame, text, org, FONT, scale, color, thick, AA)
+
+
+# ----------------------------------------------------------------------
 class Game:
 
     def __init__(self, width, height):
         self.width = width
         self.height = height
+
+        # Everything is scaled so the game looks the same at any resolution
+        k = self.k = height / 480.0
+        self.paddle_w = int(s.PADDLE_WIDTH * k)
+        self.paddle_h = int(s.PADDLE_HEIGHT * k)
+        self.margin = int(s.PADDLE_MARGIN * k)
+        self.ball_r = max(4, int(s.BALL_RADIUS * k))
+        self.start_speed = s.START_SPEED * k
+        self.max_speed = s.MAX_SPEED * k
+        self.speed_inc = s.SPEED_INCREASE * k
+        self.reset_r = int(s.RESET_CIRCLE_RADIUS * k)
+
+        self.vignette = self._make_vignette()
         self.reset()
 
+    def _make_vignette(self):
+        ys = np.linspace(-1, 1, self.height, dtype=np.float32)[:, None]
+        xs = np.linspace(-1, 1, self.width, dtype=np.float32)[None, :]
+        d = np.sqrt(xs ** 2 + ys ** 2)
+        v = 1.0 - 0.5 * np.clip(d - 0.45, 0, 1)
+        return (v * s.BACKGROUND_BRIGHTNESS)[:, :, None].astype(np.float32)
+
+    def style_background(self, frame):
+        """Darken the camera image and add a soft vignette."""
+        return (frame.astype(np.float32) * self.vignette).astype(np.uint8)
+
+    # ------------------------------------------------------------------
     def reset(self):
-        self.basket_x = self.width / 2
-        self.balls = []          # each ball is [x, y]
-        self.score = 0
-        self.lives = s.STARTING_LIVES
-        self.speed = s.START_SPEED
+        self.scores = [0, 0]
+        self.paddle_y = [self.height / 2, self.height / 2]
+        self.detected = [False, False]
+        self.winner = None
+        self.reset_hold = 0
+        self.particles = []
+        self.trail = deque(maxlen=s.TRAIL_LENGTH)
+        self.serve(random.choice([-1, 1]))
 
-    @property
-    def game_over(self):
-        return self.lives <= 0
+    def serve(self, direction):
+        self.ball = [self.width / 2, self.height / 2]
+        self.speed = self.start_speed
+        angle = random.uniform(-0.5, 0.5)
+        self.vel = [direction * self.speed * math.cos(angle),
+                    self.speed * math.sin(angle)]
+        self.trail.clear()
+        self.serve_timer = s.SERVE_DELAY_FRAMES
 
-    def update(self, tips):
-        """Move the game forward one frame. tips = list of (x, y) fingertips."""
-        if self.game_over:
+    def spawn_particles(self, x, y, color, count):
+        for _ in range(count):
+            angle = random.uniform(0, 2 * math.pi)
+            speed = random.uniform(1, 5) * self.k
+            self.particles.append([x, y, math.cos(angle) * speed,
+                                   math.sin(angle) * speed,
+                                   random.randint(12, 22), color])
+
+    # ------------------------------------------------------------------
+    def update(self, hands):
+        """hands = list of hands, each a list of 21 (x, y) pixel points."""
+        targets = [None, None]
+        in_circle = False
+        cx, cy = self.width // 2, self.height // 2
+
+        # Assign hands to players by which half of the screen they are in
+        for pts in hands:
+            tip_x, tip_y = pts[INDEX_TIP]
+            player = 0 if tip_x < self.width / 2 else 1
+            if targets[player] is None:
+                targets[player] = tip_y
+            if math.hypot(tip_x - cx, tip_y - cy) < self.reset_r:
+                in_circle = True
+
+        self.detected = [t is not None for t in targets]
+
+        # Reset by holding a fingertip in the centre circle
+        self.reset_hold = self.reset_hold + 1 if in_circle else 0
+        if self.reset_hold >= s.RESET_HOLD_FRAMES:
+            self.reset()
             return
 
-        # Move basket toward the first detected fingertip (smoothed)
-        if tips:
-            target_x = tips[0][0]
-            self.basket_x += (target_x - self.basket_x) * s.SMOOTHING
+        # Move paddles toward the hands (smoothed)
+        half = self.paddle_h / 2
+        for i in range(2):
+            if targets[i] is not None:
+                self.paddle_y[i] += (targets[i] - self.paddle_y[i]) * s.PADDLE_SMOOTHING
+            self.paddle_y[i] = max(half, min(self.height - half, self.paddle_y[i]))
 
-        # Spawn a new ball sometimes
-        if random.random() < s.SPAWN_CHANCE:
-            x = random.randint(s.BALL_RADIUS, self.width - s.BALL_RADIUS)
-            self.balls.append([x, 0])
+        # Sparks
+        for p in self.particles:
+            p[0] += p[2]
+            p[1] += p[3]
+            p[4] -= 1
+        self.particles = [p for p in self.particles if p[4] > 0]
 
-        basket_y = self.height - s.BASKET_BOTTOM_MARGIN
+        if self.winner is not None:
+            return
 
-        for ball in self.balls[:]:
-            ball[1] += self.speed
+        if self.serve_timer > 0:
+            self.serve_timer -= 1
+            return
 
-            caught = (
-                basket_y - s.BALL_RADIUS < ball[1] < basket_y + s.BASKET_HEIGHT
-                and abs(ball[0] - self.basket_x) < s.BASKET_WIDTH / 2
-            )
+        self.move_ball()
 
-            if caught:
-                self.score += 1
-                self.balls.remove(ball)
-                self.speed = min(
-                    s.MAX_SPEED, s.START_SPEED + self.score // s.SPEED_UP_EVERY
-                )
-            elif ball[1] > self.height:
-                self.lives -= 1
-                self.balls.remove(ball)
+    def paddle_x(self, player):
+        if player == 0:
+            return self.margin
+        return self.width - self.margin - self.paddle_w
 
-    def draw(self, frame):
-        """Draw everything onto the camera frame."""
-        if not self.game_over:
-            basket_y = self.height - s.BASKET_BOTTOM_MARGIN
-            bx = int(self.basket_x)
-            cv2.rectangle(
-                frame,
-                (bx - s.BASKET_WIDTH // 2, basket_y),
-                (bx + s.BASKET_WIDTH // 2, basket_y + s.BASKET_HEIGHT),
-                s.BASKET_COLOR,
-                -1,
-            )
-            for x, y in self.balls:
-                cv2.circle(frame, (int(x), int(y)), s.BALL_RADIUS, s.BALL_COLOR, -1)
+    def move_ball(self):
+        self.ball[0] += self.vel[0]
+        self.ball[1] += self.vel[1]
+        self.trail.append((int(self.ball[0]), int(self.ball[1])))
+        bx, by = self.ball
+        r = self.ball_r
+
+        # Top / bottom walls
+        if by - r < 0:
+            self.ball[1] = r
+            self.vel[1] = abs(self.vel[1])
+        elif by + r > self.height:
+            self.ball[1] = self.height - r
+            self.vel[1] = -abs(self.vel[1])
+
+        # Paddles
+        left_edge = self.margin + self.paddle_w
+        right_edge = self.width - self.margin - self.paddle_w
+        half = self.paddle_h / 2
+
+        if self.vel[0] < 0 and bx - r <= left_edge and bx > self.margin:
+            if abs(by - self.paddle_y[0]) <= half + r:
+                self.bounce(0, 1)
+        elif self.vel[0] > 0 and bx + r >= right_edge and bx < self.width - self.margin:
+            if abs(by - self.paddle_y[1]) <= half + r:
+                self.bounce(1, -1)
+
+        # Scoring
+        if self.ball[0] < 0:
+            self.point(1)
+        elif self.ball[0] > self.width:
+            self.point(0)
+
+    def bounce(self, player, direction):
+        offset = (self.ball[1] - self.paddle_y[player]) / (self.paddle_h / 2)
+        self.speed = min(self.max_speed, self.speed + self.speed_inc)
+        vy = offset * self.speed * 0.75
+        vx = math.sqrt(max(self.speed ** 2 - vy ** 2, 1))
+        self.vel = [direction * vx, vy]
+        colors = [s.P1_COLOR, s.P2_COLOR]
+        self.spawn_particles(self.ball[0], self.ball[1], colors[player], 10)
+
+    def point(self, player):
+        colors = [s.P1_COLOR, s.P2_COLOR]
+        edge_x = 0 if player == 1 else self.width
+        self.spawn_particles(edge_x, self.ball[1], colors[player], 30)
+        self.scores[player] += 1
+        if self.scores[player] >= s.WIN_SCORE:
+            self.winner = player
+            self.trail.clear()
         else:
-            cv2.putText(
-                frame, "GAME OVER - press R to restart",
-                (self.width // 2 - 260, self.height // 2),
-                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3,
-            )
+            # serve toward the player who just lost the point
+            self.serve(-1 if player == 1 else 1)
 
-        cv2.putText(
-            frame, f"Score: {self.score}   Lives: {self.lives}",
-            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2,
-        )
+    # ------------------------------------------------------------------
+    # Drawing
+    # ------------------------------------------------------------------
+    def draw(self, frame):
+        w, h, k = self.width, self.height, self.k
+        colors = [s.P1_COLOR, s.P2_COLOR]
+        pw, ph = self.paddle_w, self.paddle_h
+        ball = (int(self.ball[0]), int(self.ball[1]))
+
+        # 1. Glow layer (blurred at low resolution, then added on top)
+        layer = np.zeros_like(frame)
+        for i in range(2):
+            x, y = self.paddle_x(i), int(self.paddle_y[i])
+            rounded_rect(layer, x, y - ph // 2, x + pw, y + ph // 2, pw // 2, colors[i])
+        if self.winner is None:
+            cv2.circle(layer, ball, int(self.ball_r * 1.6), s.BALL_COLOR, -1, AA)
+        for p in self.particles:
+            cv2.circle(layer, (int(p[0]), int(p[1])), max(2, int(3 * k)), p[5], -1)
+        small = cv2.resize(layer, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (0, 0), 5)
+        glow = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+        cv2.addWeighted(frame, 1.0, glow, 1.4, 0, frame)
+
+        # 2. Dashed centre line
+        dash, gap, y = int(16 * k), int(12 * k), 0
+        while y < h:
+            cv2.line(frame, (w // 2, y), (w // 2, min(y + dash, h)), (170, 170, 170), 2, AA)
+            y += dash + gap
+
+        # 3. Paddles: coloured outline with a white core
+        inset = max(2, int(3 * k))
+        for i in range(2):
+            x, y = self.paddle_x(i), int(self.paddle_y[i])
+            rounded_rect(frame, x, y - ph // 2, x + pw, y + ph // 2, pw // 2, colors[i])
+            rounded_rect(frame, x + inset, y - ph // 2 + inset,
+                         x + pw - inset, y + ph // 2 - inset, pw // 2, s.WHITE)
+
+        # 4. Ball trail, sparks and ball
+        n = len(self.trail)
+        for idx, (tx, ty) in enumerate(self.trail):
+            frac = (idx + 1) / n
+            tint = tuple(int(c * (0.3 + 0.7 * frac)) for c in s.BALL_COLOR)
+            cv2.circle(frame, (tx, ty), max(1, int(self.ball_r * frac * 0.85)),
+                       tint, -1, AA)
+        for p in self.particles:
+            cv2.circle(frame, (int(p[0]), int(p[1])),
+                       max(1, int(2.5 * k * p[4] / 22)), p[5], -1, AA)
+        if self.winner is None:
+            outline = max(2, int(3 * k))
+            cv2.circle(frame, ball, self.ball_r + outline, s.BALL_OUTLINE_COLOR, -1, AA)
+            cv2.circle(frame, ball, self.ball_r, s.BALL_COLOR, -1, AA)
+            cv2.circle(frame, (ball[0] - self.ball_r // 3, ball[1] - self.ball_r // 3),
+                       max(2, self.ball_r // 4), (255, 255, 255), -1, AA)
+
+        # 5. Dim the scene when the game is over
+        if self.winner is not None:
+            frame[:] = cv2.convertScaleAbs(frame, alpha=0.45)
+
+        # 6. Reset circle with progress ring
+        c = (w // 2, h // 2)
+        cv2.circle(frame, c, self.reset_r, (220, 220, 220), max(1, int(k)), AA)
+        if self.reset_hold > 0:
+            frac = self.reset_hold / s.RESET_HOLD_FRAMES
+            cv2.ellipse(frame, c, (self.reset_r, self.reset_r), -90, 0, 360 * frac,
+                        s.WHITE, max(3, int(5 * k)), AA)
+        put_text(frame, "RESET", c[0], c[1] - int(self.reset_r * 0.62), 0.5 * k, (200, 200, 200), max(1, int(k)))
+
+        # 7. HUD
+        self.draw_hud(frame, colors)
+
+    def draw_hud(self, frame, colors):
+        w, h, k = self.width, self.height, self.k
+
+        # Scores
+        score_scale, score_thick = 2.2 * k, max(2, int(3 * k))
+        put_text(frame, str(self.scores[0]), w // 2 - int(90 * k), int(62 * k),
+                 score_scale, colors[0], score_thick)
+        put_text(frame, str(self.scores[1]), w // 2 + int(90 * k), int(62 * k),
+                 score_scale, colors[1], score_thick)
+        if self.winner is None:
+            put_text(frame, f"FIRST TO {s.WIN_SCORE}", w // 2, int(112 * k),
+                     0.5 * k, (210, 210, 210), max(1, int(k)))
+
+        # Player status pills
+        for i in range(2):
+            ok = self.detected[i]
+            text = f"P{i + 1} detected" if ok else f"P{i + 1} not found"
+            self.pill(frame, text, int(16 * k), colors[i] if ok else (70, 70, 70), ok,
+                      "left" if i == 0 else "right")
+
+        # Serve countdown
+        if self.winner is None and self.serve_timer > 0:
+            number = math.ceil(self.serve_timer / (s.SERVE_DELAY_FRAMES / 3))
+            put_text(frame, str(number), w // 2, h // 2 + self.reset_r + int(62 * k),
+                     3.0 * k, s.WHITE, max(3, int(5 * k)))
+
+        # Win screen
+        if self.winner is not None:
+            put_text(frame, f"PLAYER {self.winner + 1} WINS!", w // 2, int(h * 0.27),
+                     2.0 * k, colors[self.winner], max(3, int(5 * k)))
+            put_text(frame, "Hold a fingertip in the circle (or press R) to play again",
+                     w // 2, h // 2 + self.reset_r + int(45 * k),
+                     0.65 * k, s.WHITE, max(1, int(k)))
+
+        # Hint bar
+        hint = "Raise your hand to move your paddle   |   Hold a fingertip in the circle to reset"
+        (tw1, _), _ = cv2.getTextSize(hint, FONT, 1, 1)
+        scale = min(0.6 * k, (w * 0.85) / tw1)
+        (tw, th), _ = cv2.getTextSize(hint, FONT, scale, 1)
+        bar_h = th + int(22 * k)
+        y1 = h - bar_h - int(16 * k)
+        blend_rounded_rect(frame, w // 2 - tw // 2 - int(22 * k), y1,
+                           w // 2 + tw // 2 + int(22 * k), y1 + bar_h,
+                           bar_h // 2, (0, 0, 0), 0.7)
+        put_text(frame, hint, w // 2, y1 + bar_h // 2, scale, (235, 235, 235), 1)
+
+    def pill(self, frame, text, y, color, ok, align):
+        k = self.k
+        scale, thick = 0.6 * k, max(1, int(k))
+        (tw, th), _ = cv2.getTextSize(text, FONT, scale, thick)
+        ph = th + int(22 * k)
+        pw = tw + int(52 * k)
+        x = int(18 * k) if align == "left" else self.width - int(18 * k) - pw
+        blend_rounded_rect(frame, x, y, x + pw, y + ph, ph // 2, color, 0.85)
+        cv2.circle(frame, (x + int(22 * k), y + ph // 2), max(3, int(6 * k)),
+                   GREEN if ok else GRAY, -1, AA)
+        put_text(frame, text, x + int(36 * k) + tw // 2, y + ph // 2,
+                 scale, s.WHITE, thick)
